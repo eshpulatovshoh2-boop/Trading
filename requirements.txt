@@ -1,2 +1,5 @@
 python-telegram-bot[job-queue]==21.6
 metaapi-cloud-sdk
+motor==3.6.0
+cryptography
+tickerall
