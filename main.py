@@ -1,0 +1,414 @@
+import asyncio
+import base64
+import hashlib
+import logging
+import os
+
+from cryptography.fernet import Fernet
+from motor.motor_asyncio import AsyncIOMotorClient
+from telegram import Bot, InlineKeyboardButton as Btn, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from tickerall import Tickerall
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # tokenlar loglarda chiqmasin
+log = logging.getLogger("platform")
+
+MASTER_TOKEN = os.environ["TELEGRAM_TOKEN"]
+TICKERALL_API_KEY = os.environ["TICKERALL_API_KEY"]
+MONGO_URL = os.environ["MONGO_URL"]
+ENC_SECRET = os.environ["ENC_SECRET"]  # uzun tasodifiy matn, yo'qotmang!
+
+SYMBOL = os.getenv("SYMBOL", "XAUUSD")  # Exness'da ba'zan XAUUSDm
+TIMEFRAME = os.getenv("TIMEFRAME", "M5")
+VOLUME = float(os.getenv("VOLUME", "0.01"))
+MAX_VOLUME = float(os.getenv("MAX_VOLUME", "0.05"))
+VOLUME = min(VOLUME, MAX_VOLUME)
+FAST = int(os.getenv("EMA_FAST", "9"))
+SLOW = int(os.getenv("EMA_SLOW", "21"))
+SL_PCT = float(os.getenv("SL_PCT", "0.3"))
+TP_PCT = float(os.getenv("TP_PCT", "0.6"))
+DIGITS = int(os.getenv("DIGITS", "2"))
+CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
+
+db = AsyncIOMotorClient(MONGO_URL)["tradingplatform"]["bots"]
+tk = Tickerall(api_key=TICKERALL_API_KEY)
+fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(ENC_SECRET.encode()).digest()))
+children = {}  # owner_id -> Application
+_last = {}
+
+
+def enc(s):
+    return fernet.encrypt(s.encode()).decode()
+
+
+def dec(s):
+    return fernet.decrypt(s.encode()).decode()
+
+
+def ema(values, period):
+    k = 2 / (period + 1)
+    e = values[0]
+    out = [e]
+    for v in values[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+async def get_user(uid):
+    return await db.find_one({"_id": uid})
+
+
+async def save(uid, **fields):
+    await db.update_one({"_id": uid}, {"$set": fields})
+
+
+# ======================= STRATEGIYA (EMA kesishuvi) =======================
+async def run_strategy(u):
+    uid, mode = u["_id"], u["mode"]
+    aid = u["accounts"][mode]["id"]
+    bars = await asyncio.to_thread(
+        tk.candles.get, aid, symbol=SYMBOL, hours=24, timeframe=TIMEFRAME
+    )
+    bars = sorted(bars, key=lambda c: c.timestamp)
+    closed = bars[:-1]  # oxirgi sham yopilmagan
+    if len(closed) < SLOW + 5:
+        return
+    t = closed[-1].timestamp
+    if _last.get(uid) == t:
+        return
+    _last[uid] = t
+
+    closes = [c.close for c in closed]
+    fast, slow = ema(closes, FAST), ema(closes, SLOW)
+    up = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
+    down = fast[-2] >= slow[-2] and fast[-1] < slow[-1]
+    if not (up or down):
+        return
+
+    detail = await asyncio.to_thread(tk.accounts.get, aid)
+    for p in detail.positions:
+        if p.symbol == SYMBOL:
+            await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+
+    e = closes[-1]  # taxminiy kirish narxi
+    if up:
+        side, sl, tp = "BUY", round(e * (1 - SL_PCT / 100), DIGITS), round(e * (1 + TP_PCT / 100), DIGITS)
+    else:
+        side, sl, tp = "SELL", round(e * (1 + SL_PCT / 100), DIGITS), round(e * (1 - TP_PCT / 100), DIGITS)
+    await asyncio.to_thread(
+        tk.orders.place, aid, type="market", symbol=SYMBOL, side=side,
+        volume=VOLUME, stop_loss=sl, take_profit=tp,
+    )
+    app = children.get(uid)
+    if app:
+        await app.bot.send_message(
+            uid, f"✅ {side} {SYMBOL} {VOLUME} lot ({mode.upper()})\nTaxminiy narx: {e}\nSL: {sl}\nTP: {tp}"
+        )
+
+
+async def strategy_loop():
+    while True:
+        await asyncio.sleep(CHECK_SECONDS)
+        try:
+            async for u in db.find({"trading": True}):
+                try:
+                    await run_strategy(u)
+                except Exception as e:
+                    log.exception("strategiya xatosi")
+                    await save(u["_id"], trading=False)
+                    app = children.get(u["_id"])
+                    if app:
+                        await app.bot.send_message(
+                            u["_id"], f"⚠️ Xato, savdo to'xtatildi: {e}\nHisobni qayta ulash kerak bo'lishi mumkin."
+                        )
+        except Exception:
+            log.exception("loop xatosi")
+
+
+# ======================= FOYDALANUVCHI BOTI =======================
+def kb(u):
+    return InlineKeyboardMarkup(
+        [
+            [Btn("▶️ Boshlash", callback_data="on"), Btn("⏹ To'xtatish", callback_data="off")],
+            [Btn("📊 Holat", callback_data="status"), Btn(f"🔁 Rejim: {u['mode'].upper()}", callback_data="switch")],
+            [Btn("➕ Demo ulash", callback_data="link_demo"), Btn("➕ Real ulash", callback_data="link_real")],
+            [Btn("🗑 Hisobni uzish", callback_data="unlink")],
+        ]
+    )
+
+
+def menu_text(u):
+    acc = u["accounts"].get(u["mode"])
+    holat = "🟢 ISHLAYAPTI" if u["trading"] else "🔴 TO'XTATILGAN"
+    return (
+        f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot\n"
+        f"Rejim: {u['mode'].upper()}\n"
+        f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
+    )
+
+
+async def show(q, text, markup=None):
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+
+
+async def c_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = context.application.bot_data["owner"]
+    if update.effective_user.id != uid:
+        return
+    u = await get_user(uid)
+    await update.message.reply_text(menu_text(u), reply_markup=kb(u))
+
+
+async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = context.application.bot_data["owner"]
+    await q.answer()
+    if q.from_user.id != uid:
+        return
+    u = await get_user(uid)
+    d, extra = q.data, ""
+    try:
+        if d == "on":
+            if u["mode"] == "real":
+                await show(
+                    q,
+                    "⚠️ REAL hisobda savdo boshlanadi. Haqiqiy pul xavf ostida, zarar bo'lishi mumkin va foyda kafolatlanmaydi. Davom etasizmi?",
+                    InlineKeyboardMarkup([[Btn("Ha, boshlash", callback_data="on_ok"), Btn("Bekor", callback_data="cancel")]]),
+                )
+                return
+            d = "on_ok"
+        if d == "on_ok":
+            acc = u["accounts"].get(u["mode"])
+            if not acc:
+                raise RuntimeError("Avval hisobni ulang")
+            await asyncio.to_thread(tk.accounts.get, acc["id"])  # ulanishni tekshiradi
+            await save(uid, trading=True)
+            _last.pop(uid, None)
+        elif d == "off":
+            await save(uid, trading=False)
+        elif d == "status":
+            acc = u["accounts"].get(u["mode"])
+            if not acc:
+                raise RuntimeError("Avval hisobni ulang")
+            detail = await asyncio.to_thread(tk.accounts.get, acc["id"])
+            pos = list(detail.positions)
+            pnl = sum(getattr(p, "profit", 0) or 0 for p in pos)
+            extra = (
+                f"\n\nBalans: {getattr(detail, 'balance', '?')}\nEquity: {getattr(detail, 'equity', '?')}"
+                f"\nOchiq pozitsiyalar: {len(pos)} (P/L: {round(pnl, 2)})"
+            )
+        elif d == "switch":
+            new = "real" if u["mode"] == "demo" else "demo"
+            if new not in u["accounts"]:
+                extra = f"\n\n⚠️ Avval {new} hisobni ulang."
+            else:
+                await save(uid, mode=new, trading=False)
+        elif d == "link_demo":
+            context.user_data["link"] = {"mode": "demo", "step": "login"}
+            await show(q, "DEMO hisob login raqamini yozing (faqat raqam):")
+            return
+        elif d == "link_real":
+            await show(
+                q,
+                "⚠️ REAL hisob ulanyapti. Parolingiz uchinchi tomon xizmatiga (TickerAll) uzatiladi va bot sizning hisobingizda savdo qiladi. Zarar uchun o'zingiz javobgarsiz. Davom etasizmi?",
+                InlineKeyboardMarkup([[Btn("Roziman", callback_data="link_real_ok"), Btn("Bekor", callback_data="cancel")]]),
+            )
+            return
+        elif d == "link_real_ok":
+            context.user_data["link"] = {"mode": "real", "step": "login"}
+            await show(q, "REAL hisob login raqamini yozing (faqat raqam):")
+            return
+        elif d == "unlink":
+            mode = u["mode"]
+            acc = u["accounts"].get(mode)
+            if acc:
+                try:
+                    await asyncio.to_thread(tk.sessions.stop_keep_alive, acc["id"])
+                    await asyncio.to_thread(tk.accounts.remove, acc["id"])
+                except Exception:
+                    pass
+                await save(uid, trading=False)
+                await db.update_one({"_id": uid}, {"$unset": {f"accounts.{mode}": ""}})
+                extra = f"\n\n✅ {mode.upper()} hisob uzildi."
+    except Exception as e:
+        await save(uid, trading=False)
+        extra = f"\n\n⚠️ Xato: {e}"
+    u = await get_user(uid)
+    await show(q, menu_text(u) + extra, kb(u))
+
+
+async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = context.application.bot_data["owner"]
+    link = context.user_data.get("link")
+    if update.effective_user.id != uid or not link:
+        return
+    t = update.message.text.strip()
+    if link["step"] == "login":
+        if not t.isdigit():
+            await update.message.reply_text("Login faqat raqam bo'lishi kerak. Qayta yozing:")
+            return
+        link["login"], link["step"] = t, "server"
+        await update.message.reply_text("Server nomini yozing (Exness bergan nomni aynan, masalan Exness-MT5Trial7):")
+    elif link["step"] == "server":
+        is_demo_server = "trial" in t.lower()
+        if link["mode"] == "demo" and not is_demo_server:
+            await update.message.reply_text("Bu DEMO server emas (nomida 'Trial' bo'lishi kerak). Demo server nomini yozing:")
+            return
+        if link["mode"] == "real" and is_demo_server:
+            await update.message.reply_text("Bu DEMO server. REAL hisob server nomini yozing:")
+            return
+        link["server"], link["step"] = t, "password"
+        await update.message.reply_text("Hisob parolini yozing. Xabaringiz darrov o'chiriladi:")
+    elif link["step"] == "password":
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        context.user_data.pop("link", None)
+        mode, login, server = link["mode"], link["login"], link["server"]
+        await context.bot.send_message(uid, "⏳ Hisob ulanmoqda...")
+        try:
+            sess = await asyncio.to_thread(
+                tk.sessions.keep_alive, broker="mt5", server=server, account=int(login), password=t
+            )
+            await db.update_one(
+                {"_id": uid},
+                {"$set": {"mode": mode, "trading": False, f"accounts.{mode}": {"id": sess.account_id, "login": login, "server": server}}},
+            )
+            u = await get_user(uid)
+            await context.bot.send_message(uid, "✅ Hisob ulandi!\n\n" + menu_text(u), reply_markup=kb(u))
+        except Exception as e:
+            await context.bot.send_message(
+                uid, f"⚠️ Ulanib bo'lmadi: {e}\nLogin, server va parolni tekshirib, qayta urinib ko'ring (/start)."
+            )
+
+
+async def start_child(owner_id, token):
+    app = Application.builder().token(token).build()
+    app.bot_data["owner"] = owner_id
+    app.add_handler(CommandHandler(["start", "menu"], c_menu))
+    app.add_handler(CallbackQueryHandler(c_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, c_text))
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
+    children[owner_id] = app
+
+
+async def stop_child(owner_id):
+    app = children.pop(owner_id, None)
+    if app:
+        try:
+            await app.updater.stop()
+            await app.stop()
+            await app.shutdown()
+        except Exception:
+            log.exception("child to'xtatishda xato")
+
+
+# ======================= ASOSIY BOT (token qabul qiladi) =======================
+async def m_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = await get_user(uid)
+    if u and uid in children:
+        await update.message.reply_text(
+            f"Sizning botingiz: @{u['username']}\nUni oching va /start bosing.\n\nBotni o'chirish: /delete"
+        )
+        return
+    context.user_data["await_token"] = True
+    await update.message.reply_text(
+        "Salom! Savdo botingizni yaratamiz.\n\n"
+        "1. Telegram'da @BotFather ga kiring.\n"
+        "2. /newbot yozib, o'z botingizni yarating.\n"
+        "3. U bergan TOKENni shu yerga yuboring (xabaringiz o'chiriladi).\n\n"
+        "Keyin o'z botingizda Exness login, server va parolni kiritasiz."
+    )
+
+
+async def m_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not context.user_data.get("await_token"):
+        return
+    token = update.message.text.strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if token == MASTER_TOKEN:
+        await context.bot.send_message(uid, "Bu asosiy bot tokeni. O'zingizning yangi botingiz tokenini yuboring.")
+        return
+    try:
+        async with Bot(token) as b:
+            me = await b.get_me()
+    except Exception:
+        await context.bot.send_message(uid, "Token noto'g'ri. @BotFather bergan tokenni qayta yuboring:")
+        return
+    other = await db.find_one({"bot_id": me.id})
+    if other and other["_id"] != uid:
+        await context.bot.send_message(uid, "Bu bot boshqa foydalanuvchida ishlatilmoqda. Yangi bot yarating.")
+        return
+    context.user_data.pop("await_token", None)
+    await stop_child(uid)
+    await db.update_one(
+        {"_id": uid},
+        {
+            "$set": {"token_enc": enc(token), "bot_id": me.id, "username": me.username},
+            "$setOnInsert": {"mode": "demo", "trading": False, "accounts": {}},
+        },
+        upsert=True,
+    )
+    await start_child(uid, token)
+    await context.bot.send_message(uid, f"✅ Botingiz tayyor: @{me.username}\nUni oching va /start bosing.")
+
+
+async def m_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = await get_user(uid)
+    if not u:
+        return
+    await stop_child(uid)
+    for acc in u.get("accounts", {}).values():
+        try:
+            await asyncio.to_thread(tk.sessions.stop_keep_alive, acc["id"])
+            await asyncio.to_thread(tk.accounts.remove, acc["id"])
+        except Exception:
+            pass
+    await db.delete_one({"_id": uid})
+    await update.message.reply_text("Botingiz va ulangan hisoblar o'chirildi. Yangidan boshlash: /start")
+
+
+async def main():
+    await db.update_many({}, {"$set": {"trading": False}})  # xavfsizlik
+
+    master = Application.builder().token(MASTER_TOKEN).build()
+    master.add_handler(CommandHandler("start", m_start))
+    master.add_handler(CommandHandler("delete", m_delete))
+    master.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, m_text))
+    await master.initialize()
+    await master.start()
+    await master.updater.start_polling()
+
+    async for b in db.find({}):
+        try:
+            await start_child(b["_id"], dec(b["token_enc"]))
+        except Exception:
+            log.exception("bot ishga tushmadi: %s", b.get("username"))
+
+    asyncio.create_task(strategy_loop())
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
