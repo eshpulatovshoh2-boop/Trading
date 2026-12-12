@@ -101,17 +101,29 @@ async def run_strategy(u):
 
     e = closes[-1]  # taxminiy kirish narxi
     if up:
-        side, sl, tp = "BUY", round(e * (1 - SL_PCT / 100), DIGITS), round(e * (1 + TP_PCT / 100), DIGITS)
+        side = "BUY"
+        sl = round(e * (1 - SL_PCT / 100), DIGITS)
+        tp = round(e * (1 + TP_PCT / 100), DIGITS)
     else:
-        side, sl, tp = "SELL", round(e * (1 + SL_PCT / 100), DIGITS), round(e * (1 - TP_PCT / 100), DIGITS)
+        side = "SELL"
+        sl = round(e * (1 + SL_PCT / 100), DIGITS)
+        tp = round(e * (1 - TP_PCT / 100), DIGITS)
     await asyncio.to_thread(
-        tk.orders.place, aid, type="market", symbol=SYMBOL, side=side,
-        volume=VOLUME, stop_loss=sl, take_profit=tp,
+        tk.orders.place,
+        aid,
+        type="market",
+        symbol=SYMBOL,
+        side=side,
+        volume=VOLUME,
+        stop_loss=sl,
+        take_profit=tp,
     )
     app = children.get(uid)
     if app:
         await app.bot.send_message(
-            uid, f"✅ {side} {SYMBOL} {VOLUME} lot ({mode.upper()})\nTaxminiy narx: {e}\nSL: {sl}\nTP: {tp}"
+            uid,
+            f"✅ {side} {SYMBOL} {VOLUME} lot ({mode.upper()})\n"
+            f"Taxminiy narx: {e}\nSL: {sl}\nTP: {tp}",
         )
 
 
@@ -128,7 +140,9 @@ async def strategy_loop():
                     app = children.get(u["_id"])
                     if app:
                         await app.bot.send_message(
-                            u["_id"], f"⚠️ Xato, savdo to'xtatildi: {e}\nHisobni qayta ulash kerak bo'lishi mumkin."
+                            u["_id"],
+                            f"⚠️ Xato, savdo to'xtatildi: {e}\n"
+                            "Hisobni qayta ulash kerak bo'lishi mumkin.",
                         )
         except Exception:
             log.exception("loop xatosi")
@@ -138,9 +152,18 @@ async def strategy_loop():
 def kb(u):
     return InlineKeyboardMarkup(
         [
-            [Btn("▶️ Boshlash", callback_data="on"), Btn("⏹ To'xtatish", callback_data="off")],
-            [Btn("📊 Holat", callback_data="status"), Btn(f"🔁 Rejim: {u['mode'].upper()}", callback_data="switch")],
-            [Btn("➕ Demo ulash", callback_data="link_demo"), Btn("➕ Real ulash", callback_data="link_real")],
+            [
+                Btn("▶️ Boshlash", callback_data="on"),
+                Btn("⏹ To'xtatish", callback_data="off"),
+            ],
+            [
+                Btn("📊 Holat", callback_data="status"),
+                Btn(f"🔁 Rejim: {u['mode'].upper()}", callback_data="switch"),
+            ],
+            [
+                Btn("➕ Demo ulash", callback_data="link_demo"),
+                Btn("➕ Real ulash", callback_data="link_real"),
+            ],
             [Btn("🗑 Hisobni uzish", callback_data="unlink")],
         ]
     )
@@ -184,8 +207,11 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if u["mode"] == "real":
                 await show(
                     q,
-                    "⚠️ REAL hisobda savdo boshlanadi. Haqiqiy pul xavf ostida, zarar bo'lishi mumkin va foyda kafolatlanmaydi. Davom etasizmi?",
-                    InlineKeyboardMarkup([[Btn("Ha, boshlash", callback_data="on_ok"), Btn("Bekor", callback_data="cancel")]]),
+                    "⚠️ REAL hisobda savdo boshlanadi. Haqiqiy pul xavf ostida, "
+                    "zarar bo'lishi mumkin va foyda kafolatlanmaydi. Davom etasizmi?",
+                    InlineKeyboardMarkup(
+                        [[Btn("Ha, boshlash", callback_data="on_ok"), Btn("Bekor", callback_data="cancel")]]
+                    ),
                 )
                 return
             d = "on_ok"
@@ -206,7 +232,8 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pos = list(detail.positions)
             pnl = sum(getattr(p, "profit", 0) or 0 for p in pos)
             extra = (
-                f"\n\nBalans: {getattr(detail, 'balance', '?')}\nEquity: {getattr(detail, 'equity', '?')}"
+                f"\n\nBalans: {getattr(detail, 'balance', '?')}"
+                f"\nEquity: {getattr(detail, 'equity', '?')}"
                 f"\nOchiq pozitsiyalar: {len(pos)} (P/L: {round(pnl, 2)})"
             )
         elif d == "switch":
@@ -222,8 +249,12 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "link_real":
             await show(
                 q,
-                "⚠️ REAL hisob ulanyapti. Parolingiz uchinchi tomon xizmatiga (TickerAll) uzatiladi va bot sizning hisobingizda savdo qiladi. Zarar uchun o'zingiz javobgarsiz. Davom etasizmi?",
-                InlineKeyboardMarkup([[Btn("Roziman", callback_data="link_real_ok"), Btn("Bekor", callback_data="cancel")]]),
+                "⚠️ REAL hisob ulanyapti. Parolingiz uchinchi tomon xizmatiga (TickerAll) "
+                "uzatiladi va bot sizning hisobingizda savdo qiladi. Zarar uchun o'zingiz "
+                "javobgarsiz. Davom etasizmi?",
+                InlineKeyboardMarkup(
+                    [[Btn("Roziman", callback_data="link_real_ok"), Btn("Bekor", callback_data="cancel")]]
+                ),
             )
             return
         elif d == "link_real_ok":
@@ -260,11 +291,15 @@ async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Login faqat raqam bo'lishi kerak. Qayta yozing:")
             return
         link["login"], link["step"] = t, "server"
-        await update.message.reply_text("Server nomini yozing (Exness bergan nomni aynan, masalan Exness-MT5Trial7):")
+        await update.message.reply_text(
+            "Server nomini yozing (Exness bergan nomni aynan, masalan Exness-MT5Trial7):"
+        )
     elif link["step"] == "server":
         is_demo_server = "trial" in t.lower()
         if link["mode"] == "demo" and not is_demo_server:
-            await update.message.reply_text("Bu DEMO server emas (nomida 'Trial' bo'lishi kerak). Demo server nomini yozing:")
+            await update.message.reply_text(
+                "Bu DEMO server emas (nomida 'Trial' bo'lishi kerak). Demo server nomini yozing:"
+            )
             return
         if link["mode"] == "real" and is_demo_server:
             await update.message.reply_text("Bu DEMO server. REAL hisob server nomini yozing:")
@@ -281,17 +316,35 @@ async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(uid, "⏳ Hisob ulanmoqda...")
         try:
             sess = await asyncio.to_thread(
-                tk.sessions.keep_alive, broker="mt5", server=server, account=int(login), password=t
+                tk.sessions.keep_alive,
+                broker="mt5",
+                server=server,
+                account=int(login),
+                password=t,
             )
             await db.update_one(
                 {"_id": uid},
-                {"$set": {"mode": mode, "trading": False, f"accounts.{mode}": {"id": sess.account_id, "login": login, "server": server}}},
+                {
+                    "$set": {
+                        "mode": mode,
+                        "trading": False,
+                        f"accounts.{mode}": {
+                            "id": sess.account_id,
+                            "login": login,
+                            "server": server,
+                        },
+                    }
+                },
             )
             u = await get_user(uid)
-            await context.bot.send_message(uid, "✅ Hisob ulandi!\n\n" + menu_text(u), reply_markup=kb(u))
+            await context.bot.send_message(
+                uid, "✅ Hisob ulandi!\n\n" + menu_text(u), reply_markup=kb(u)
+            )
         except Exception as e:
             await context.bot.send_message(
-                uid, f"⚠️ Ulanib bo'lmadi: {e}\nLogin, server va parolni tekshirib, qayta urinib ko'ring (/start)."
+                uid,
+                f"⚠️ Ulanib bo'lmadi: {e}\n"
+                "Login, server va parolni tekshirib, qayta urinib ko'ring (/start).",
             )
 
 
@@ -324,7 +377,8 @@ async def m_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = await get_user(uid)
     if u and uid in children:
         await update.message.reply_text(
-            f"Sizning botingiz: @{u['username']}\nUni oching va /start bosing.\n\nBotni o'chirish: /delete"
+            f"Sizning botingiz: @{u['username']}\n"
+            "Uni oching va /start bosing.\n\nBotni o'chirish: /delete"
         )
         return
     context.user_data["await_token"] = True
@@ -347,17 +401,23 @@ async def m_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     if token == MASTER_TOKEN:
-        await context.bot.send_message(uid, "Bu asosiy bot tokeni. O'zingizning yangi botingiz tokenini yuboring.")
+        await context.bot.send_message(
+            uid, "Bu asosiy bot tokeni. O'zingizning yangi botingiz tokenini yuboring."
+        )
         return
     try:
         async with Bot(token) as b:
             me = await b.get_me()
     except Exception:
-        await context.bot.send_message(uid, "Token noto'g'ri. @BotFather bergan tokenni qayta yuboring:")
+        await context.bot.send_message(
+            uid, "Token noto'g'ri. @BotFather bergan tokenni qayta yuboring:"
+        )
         return
     other = await db.find_one({"bot_id": me.id})
     if other and other["_id"] != uid:
-        await context.bot.send_message(uid, "Bu bot boshqa foydalanuvchida ishlatilmoqda. Yangi bot yarating.")
+        await context.bot.send_message(
+            uid, "Bu bot boshqa foydalanuvchida ishlatilmoqda. Yangi bot yarating."
+        )
         return
     context.user_data.pop("await_token", None)
     await stop_child(uid)
@@ -370,7 +430,9 @@ async def m_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert=True,
     )
     await start_child(uid, token)
-    await context.bot.send_message(uid, f"✅ Botingiz tayyor: @{me.username}\nUni oching va /start bosing.")
+    await context.bot.send_message(
+        uid, f"✅ Botingiz tayyor: @{me.username}\nUni oching va /start bosing."
+    )
 
 
 async def m_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -386,7 +448,9 @@ async def m_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
     await db.delete_one({"_id": uid})
-    await update.message.reply_text("Botingiz va ulangan hisoblar o'chirildi. Yangidan boshlash: /start")
+    await update.message.reply_text(
+        "Botingiz va ulangan hisoblar o'chirildi. Yangidan boshlash: /start"
+    )
 
 
 async def main():
