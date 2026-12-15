@@ -37,6 +37,7 @@ SL_PCT = float(os.getenv("SL_PCT", "0.3"))
 TP_PCT = float(os.getenv("TP_PCT", "0.6"))
 DIGITS = int(os.getenv("DIGITS", "2"))
 CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
+NUM_TRADES = int(os.getenv("NUM_TRADES", "3"))  # bitta signalda nechta savdo ochiladi
 
 db = AsyncIOMotorClient(MONGO_URL)["tradingplatform"]["bots"]
 tk = Tickerall(api_key=TICKERALL_API_KEY)
@@ -108,21 +109,24 @@ async def run_strategy(u):
         side = "SELL"
         sl = round(e * (1 + SL_PCT / 100), DIGITS)
         tp = round(e * (1 - TP_PCT / 100), DIGITS)
-    await asyncio.to_thread(
-        tk.orders.place,
-        aid,
-        type="market",
-        symbol=SYMBOL,
-        side=side,
-        volume=VOLUME,
-        stop_loss=sl,
-        take_profit=tp,
-    )
+    placed = 0
+    for _ in range(NUM_TRADES):
+        await asyncio.to_thread(
+            tk.orders.place,
+            aid,
+            type="market",
+            symbol=SYMBOL,
+            side=side,
+            volume=VOLUME,
+            stop_loss=sl,
+            take_profit=tp,
+        )
+        placed += 1
     app = children.get(uid)
     if app:
         await app.bot.send_message(
             uid,
-            f"✅ {side} {SYMBOL} {VOLUME} lot ({mode.upper()})\n"
+            f"✅ {side} {SYMBOL} {VOLUME} lot x {placed} ({mode.upper()})\n"
             f"Taxminiy narx: {e}\nSL: {sl}\nTP: {tp}",
         )
 
@@ -173,7 +177,7 @@ def menu_text(u):
     acc = u["accounts"].get(u["mode"])
     holat = "🟢 ISHLAYAPTI" if u["trading"] else "🔴 TO'XTATILGAN"
     return (
-        f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot\n"
+        f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot x {NUM_TRADES}\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
