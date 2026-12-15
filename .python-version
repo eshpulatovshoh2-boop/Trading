@@ -1,1 +1,10 @@
-3.11
+    await asyncio.to_thread(
+        tk.orders.place,
+        aid,
+        type="market",
+        symbol=SYMBOL,
+        side=side,
+        volume=VOLUME,
+        stop_loss=sl,
+        take_profit=tp,
+    )
