@@ -3,6 +3,7 @@ import base64
 import hashlib
 import logging
 import os
+import time
 
 from cryptography.fernet import Fernet
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -38,12 +39,15 @@ TP_PCT = float(os.getenv("TP_PCT", "0.6"))
 DIGITS = int(os.getenv("DIGITS", "2"))
 CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
 NUM_TRADES = int(os.getenv("NUM_TRADES", "3"))  # bitta signalda nechta savdo ochiladi
+# 0 = EMA kesishuvi bo'yicha, 10 = har 10 daqiqada yopib-ochadi
+INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "10"))
 
 db = AsyncIOMotorClient(MONGO_URL)["tradingplatform"]["bots"]
 tk = Tickerall(api_key=TICKERALL_API_KEY)
 fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(ENC_SECRET.encode()).digest()))
 children = {}  # owner_id -> Application
 _last = {}
+_last_open = {}
 
 
 def enc(s):
@@ -72,10 +76,15 @@ async def save(uid, **fields):
     await db.update_one({"_id": uid}, {"$set": fields})
 
 
-# ======================= STRATEGIYA (EMA kesishuvi) =======================
+# ======================= STRATEGIYA (EMA) =======================
 async def run_strategy(u):
     uid, mode = u["_id"], u["mode"]
     aid = u["accounts"][mode]["id"]
+
+    if INTERVAL_MIN > 0:
+        if time.time() - _last_open.get(uid, 0) < INTERVAL_MIN * 60:
+            return
+
     bars = await asyncio.to_thread(
         tk.candles.get, aid, symbol=SYMBOL, hours=24, timeframe=TIMEFRAME
     )
@@ -83,17 +92,22 @@ async def run_strategy(u):
     closed = bars[:-1]  # oxirgi sham yopilmagan
     if len(closed) < SLOW + 5:
         return
-    t = closed[-1].timestamp
-    if _last.get(uid) == t:
-        return
-    _last[uid] = t
-
     closes = [c.close for c in closed]
     fast, slow = ema(closes, FAST), ema(closes, SLOW)
-    up = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
-    down = fast[-2] >= slow[-2] and fast[-1] < slow[-1]
-    if not (up or down):
-        return
+
+    if INTERVAL_MIN > 0:
+        up = fast[-1] > slow[-1]
+        down = not up
+        _last_open[uid] = time.time()
+    else:
+        t = closed[-1].timestamp
+        if _last.get(uid) == t:
+            return
+        _last[uid] = t
+        up = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
+        down = fast[-2] >= slow[-2] and fast[-1] < slow[-1]
+        if not (up or down):
+            return
 
     detail = await asyncio.to_thread(tk.accounts.get, aid)
     for p in detail.positions:
@@ -176,8 +190,10 @@ def kb(u):
 def menu_text(u):
     acc = u["accounts"].get(u["mode"])
     holat = "🟢 ISHLAYAPTI" if u["trading"] else "🔴 TO'XTATILGAN"
+    usul = f"har {INTERVAL_MIN} daq" if INTERVAL_MIN > 0 else "EMA kesishuvi"
     return (
         f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot x {NUM_TRADES}\n"
+        f"Usul: {usul}\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
@@ -226,6 +242,7 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(tk.accounts.get, acc["id"])  # ulanishni tekshiradi
             await save(uid, trading=True)
             _last.pop(uid, None)
+            _last_open.pop(uid, None)
         elif d == "off":
             await save(uid, trading=False)
         elif d == "status":
