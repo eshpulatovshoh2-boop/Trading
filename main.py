@@ -38,9 +38,12 @@ SL_PCT = float(os.getenv("SL_PCT", "0.3"))
 TP_PCT = float(os.getenv("TP_PCT", "0.6"))
 DIGITS = int(os.getenv("DIGITS", "2"))
 CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
-NUM_TRADES = int(os.getenv("NUM_TRADES", "3"))  # bitta signalda nechta savdo ochiladi
-# 0 = EMA kesishuvi bo'yicha, 10 = har 10 daqiqada yopib-ochadi
-INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "10"))
+NUM_TRADES = int(os.getenv("NUM_TRADES", "1"))
+INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "0"))  # 0 = EMA kesishuvi
+# Foydani himoya qilish
+BE_TRIGGER_PCT = float(os.getenv("BE_TRIGGER_PCT", "0.15"))  # shuncha foyda bo'lsa SL kirishga ko'chadi
+TRAIL_PCT = float(os.getenv("TRAIL_PCT", "0.15"))  # SL narxdan shuncha ortda yuradi
+DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "3"))  # kunlik zarar chegarasi (0 = o'chiq)
 
 db = AsyncIOMotorClient(MONGO_URL)["tradingplatform"]["bots"]
 tk = Tickerall(api_key=TICKERALL_API_KEY)
@@ -48,6 +51,9 @@ fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(ENC_SECRET.encode()).dig
 children = {}  # owner_id -> Application
 _last = {}
 _last_open = {}
+_day = {}  # uid -> (sana, kun boshidagi equity)
+_moved = set()
+_logged_attrs = False
 
 
 def enc(s):
@@ -76,19 +82,102 @@ async def save(uid, **fields):
     await db.update_one({"_id": uid}, {"$set": fields})
 
 
+async def get_detail(aid):
+    """Hisob ma'lumotini oladi, ulanish uzilgan bo'lsa qayta ulanishga urinadi."""
+    try:
+        return await asyncio.to_thread(tk.accounts.get, aid)
+    except Exception:
+        await asyncio.to_thread(tk.accounts.reconnect, aid)
+        return await asyncio.to_thread(tk.accounts.get, aid)
+
+
+def pos_entry(p):
+    for n in ("open_price", "price_open", "entry_price", "price"):
+        v = getattr(p, n, None)
+        if v:
+            return float(v)
+    return None
+
+
+# ======================= FOYDANI HIMOYA QILISH =======================
+async def manage_positions(aid, uid, positions, price):
+    """Breakeven va trailing stop."""
+    global _logged_attrs
+    for p in positions:
+        if p.symbol != SYMBOL:
+            continue
+        if not _logged_attrs:
+            log.info("pozitsiya maydonlari: %s", [a for a in dir(p) if not a.startswith("_")])
+            _logged_attrs = True
+        entry = pos_entry(p)
+        if entry is None:
+            continue
+        sl = float(getattr(p, "stop_loss", 0) or 0)
+        step = price * 0.0002  # juda kichik siljishlarni e'tiborsiz qoldiramiz
+        if "BUY" in str(p.side).upper():
+            if price < entry * (1 + BE_TRIGGER_PCT / 100):
+                continue
+            new_sl = round(max(entry, price * (1 - TRAIL_PCT / 100)), DIGITS)
+            if new_sl >= price or (sl != 0 and new_sl - sl < step):
+                continue
+        else:
+            if price > entry * (1 - BE_TRIGGER_PCT / 100):
+                continue
+            new_sl = round(min(entry, price * (1 + TRAIL_PCT / 100)), DIGITS)
+            if new_sl <= price or (sl != 0 and sl - new_sl < step):
+                continue
+        await asyncio.to_thread(tk.positions.modify, aid, ticket=p.ticket, stop_loss=new_sl)
+        if p.ticket not in _moved:
+            _moved.add(p.ticket)
+            app = children.get(uid)
+            if app:
+                await app.bot.send_message(uid, f"🔒 SL ko'chirildi: {new_sl} (foyda himoyalandi)")
+
+
+async def check_daily_loss(aid, uid, detail):
+    equity = getattr(detail, "equity", None)
+    if equity is None or DAILY_LOSS_PCT <= 0:
+        return False
+    equity = float(equity)
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    st = _day.get(uid)
+    if not st or st[0] != day:
+        _day[uid] = (day, equity)
+        return False
+    if equity < st[1] * (1 - DAILY_LOSS_PCT / 100):
+        for p in detail.positions:
+            if p.symbol == SYMBOL:
+                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+        await save(uid, trading=False)
+        app = children.get(uid)
+        if app:
+            await app.bot.send_message(
+                uid,
+                f"🛑 Kunlik zarar chegarasi ({DAILY_LOSS_PCT}%) oshdi. "
+                "Savdolar yopildi va bot to'xtatildi.",
+            )
+        return True
+    return False
+
+
 # ======================= STRATEGIYA (EMA) =======================
 async def run_strategy(u):
     uid, mode = u["_id"], u["mode"]
     aid = u["accounts"][mode]["id"]
 
-    if INTERVAL_MIN > 0:
-        if time.time() - _last_open.get(uid, 0) < INTERVAL_MIN * 60:
-            return
+    detail = await get_detail(aid)
+    if await check_daily_loss(aid, uid, detail):
+        return
 
     bars = await asyncio.to_thread(
         tk.candles.get, aid, symbol=SYMBOL, hours=24, timeframe=TIMEFRAME
     )
     bars = sorted(bars, key=lambda c: c.timestamp)
+    if len(bars) < 3:
+        return
+    price = float(bars[-1].close)  # joriy narxga yaqin qiymat
+    await manage_positions(aid, uid, list(detail.positions), price)
+
     closed = bars[:-1]  # oxirgi sham yopilmagan
     if len(closed) < SLOW + 5:
         return
@@ -96,6 +185,8 @@ async def run_strategy(u):
     fast, slow = ema(closes, FAST), ema(closes, SLOW)
 
     if INTERVAL_MIN > 0:
+        if time.time() - _last_open.get(uid, 0) < INTERVAL_MIN * 60:
+            return
         up = fast[-1] > slow[-1]
         down = not up
         _last_open[uid] = time.time()
@@ -109,12 +200,11 @@ async def run_strategy(u):
         if not (up or down):
             return
 
-    detail = await asyncio.to_thread(tk.accounts.get, aid)
     for p in detail.positions:
         if p.symbol == SYMBOL:
             await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
 
-    e = closes[-1]  # taxminiy kirish narxi
+    e = price
     if up:
         side = "BUY"
         sl = round(e * (1 - SL_PCT / 100), DIGITS)
@@ -193,7 +283,8 @@ def menu_text(u):
     usul = f"har {INTERVAL_MIN} daq" if INTERVAL_MIN > 0 else "EMA kesishuvi"
     return (
         f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot x {NUM_TRADES}\n"
-        f"Usul: {usul}\n"
+        f"Usul: {usul} · SL {SL_PCT}% · TP {TP_PCT}%\n"
+        f"Himoya: breakeven {BE_TRIGGER_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
@@ -239,17 +330,18 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             acc = u["accounts"].get(u["mode"])
             if not acc:
                 raise RuntimeError("Avval hisobni ulang")
-            await asyncio.to_thread(tk.accounts.get, acc["id"])  # ulanishni tekshiradi
+            await get_detail(acc["id"])  # ulanishni tekshiradi (kerak bo'lsa qayta ulaydi)
             await save(uid, trading=True)
             _last.pop(uid, None)
             _last_open.pop(uid, None)
+            _day.pop(uid, None)
         elif d == "off":
             await save(uid, trading=False)
         elif d == "status":
             acc = u["accounts"].get(u["mode"])
             if not acc:
                 raise RuntimeError("Avval hisobni ulang")
-            detail = await asyncio.to_thread(tk.accounts.get, acc["id"])
+            detail = await get_detail(acc["id"])
             pos = list(detail.positions)
             pnl = sum(getattr(p, "profit", 0) or 0 for p in pos)
             extra = (
