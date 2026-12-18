@@ -22,37 +22,42 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # tokenlar loglarda chiqmasin
 log = logging.getLogger("platform")
 
+# ----------------------------- SOZLAMALAR -----------------------------
 MASTER_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TICKERALL_API_KEY = os.environ["TICKERALL_API_KEY"]
 MONGO_URL = os.environ["MONGO_URL"]
 ENC_SECRET = os.environ["ENC_SECRET"]  # uzun tasodifiy matn, yo'qotmang!
 
-SYMBOL = os.getenv("SYMBOL", "XAUUSD")  # Exness'da ba'zan XAUUSDm
-TIMEFRAME = os.getenv("TIMEFRAME", "M5")
-VOLUME = float(os.getenv("VOLUME", "0.01"))
-MAX_VOLUME = float(os.getenv("MAX_VOLUME", "0.05"))
-VOLUME = min(VOLUME, MAX_VOLUME)
+SYMBOL = os.getenv("SYMBOL", "XAUUSDm")
+TIMEFRAME = os.getenv("TIMEFRAME", "M15")  # M5, M15, M30, H1, H4
+VOLUME = min(float(os.getenv("VOLUME", "0.01")), float(os.getenv("MAX_VOLUME", "0.05")))
+NUM_TRADES = int(os.getenv("NUM_TRADES", "3"))  # bitta signalda nechta savdo
 FAST = int(os.getenv("EMA_FAST", "9"))
 SLOW = int(os.getenv("EMA_SLOW", "21"))
+TREND = int(os.getenv("TREND_EMA", "100"))  # katta trend filtri
+RSI_MAX = float(os.getenv("RSI_MAX", "70"))  # BUY faqat RSI shundan past bo'lsa
+RSI_MIN = float(os.getenv("RSI_MIN", "30"))  # SELL faqat RSI shundan baland bo'lsa
 SL_PCT = float(os.getenv("SL_PCT", "0.3"))
 TP_PCT = float(os.getenv("TP_PCT", "0.6"))
 DIGITS = int(os.getenv("DIGITS", "2"))
 CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
-NUM_TRADES = int(os.getenv("NUM_TRADES", "1"))
-INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "0"))  # 0 = EMA kesishuvi
-# Foydani himoya qilish
-BE_TRIGGER_PCT = float(os.getenv("BE_TRIGGER_PCT", "0.15"))  # shuncha foyda bo'lsa SL kirishga ko'chadi
+BE_TRIGGER_PCT = float(os.getenv("BE_TRIGGER_PCT", "0.15"))  # shuncha foydada SL kirishga ko'chadi
 TRAIL_PCT = float(os.getenv("TRAIL_PCT", "0.15"))  # SL narxdan shuncha ortda yuradi
 DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "3"))  # kunlik zarar chegarasi (0 = o'chiq)
+
+TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
+HOURS = int(os.getenv("CANDLE_HOURS", "0")) or max(
+    24, int(TREND * 1.6 * TF_MIN.get(TIMEFRAME, 15) / 60) + 2
+)
 
 db = AsyncIOMotorClient(MONGO_URL)["tradingplatform"]["bots"]
 tk = Tickerall(api_key=TICKERALL_API_KEY)
 fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(ENC_SECRET.encode()).digest()))
 children = {}  # owner_id -> Application
-_last = {}
-_last_open = {}
+_last = {}  # uid -> oxirgi tahlil qilingan sham vaqti
 _day = {}  # uid -> (sana, kun boshidagi equity)
 _moved = set()
+_analysis = {}  # uid -> oxirgi tahlil matni
 _logged_attrs = False
 
 
@@ -64,6 +69,7 @@ def dec(s):
     return fernet.decrypt(s.encode()).decode()
 
 
+# ----------------------------- KO'RSATKICHLAR -----------------------------
 def ema(values, period):
     k = 2 / (period + 1)
     e = values[0]
@@ -74,6 +80,25 @@ def ema(values, period):
     return out
 
 
+def rsi(values, period=14):
+    if len(values) <= period:
+        return 50.0
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        d = values[i] - values[i - 1]
+        gains += max(d, 0)
+        losses += max(-d, 0)
+    ag, al = gains / period, losses / period
+    for i in range(period + 1, len(values)):
+        d = values[i] - values[i - 1]
+        ag = (ag * (period - 1) + max(d, 0)) / period
+        al = (al * (period - 1) + max(-d, 0)) / period
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+# ----------------------------- YORDAMCHI -----------------------------
 async def get_user(uid):
     return await db.find_one({"_id": uid})
 
@@ -83,7 +108,7 @@ async def save(uid, **fields):
 
 
 async def get_detail(aid):
-    """Hisob ma'lumotini oladi, ulanish uzilgan bo'lsa qayta ulanishga urinadi."""
+    """Hisob ma'lumotini oladi; ulanish uzilgan bo'lsa qayta ulanishga urinadi."""
     try:
         return await asyncio.to_thread(tk.accounts.get, aid)
     except Exception:
@@ -99,7 +124,7 @@ def pos_entry(p):
     return None
 
 
-# ======================= FOYDANI HIMOYA QILISH =======================
+# ----------------------------- FOYDANI HIMOYA QILISH -----------------------------
 async def manage_positions(aid, uid, positions, price):
     """Breakeven va trailing stop."""
     global _logged_attrs
@@ -113,7 +138,7 @@ async def manage_positions(aid, uid, positions, price):
         if entry is None:
             continue
         sl = float(getattr(p, "stop_loss", 0) or 0)
-        step = price * 0.0002  # juda kichik siljishlarni e'tiborsiz qoldiramiz
+        step = price * 0.0002
         if "BUY" in str(p.side).upper():
             if price < entry * (1 + BE_TRIGGER_PCT / 100):
                 continue
@@ -160,7 +185,7 @@ async def check_daily_loss(aid, uid, detail):
     return False
 
 
-# ======================= STRATEGIYA (EMA) =======================
+# ----------------------------- TAHLIL VA SAVDO -----------------------------
 async def run_strategy(u):
     uid, mode = u["_id"], u["mode"]
     aid = u["accounts"][mode]["id"]
@@ -170,7 +195,7 @@ async def run_strategy(u):
         return
 
     bars = await asyncio.to_thread(
-        tk.candles.get, aid, symbol=SYMBOL, hours=24, timeframe=TIMEFRAME
+        tk.candles.get, aid, symbol=SYMBOL, hours=HOURS, timeframe=TIMEFRAME
     )
     bars = sorted(bars, key=lambda c: c.timestamp)
     if len(bars) < 3:
@@ -178,39 +203,45 @@ async def run_strategy(u):
     price = float(bars[-1].close)  # joriy narxga yaqin qiymat
     await manage_positions(aid, uid, list(detail.positions), price)
 
-    closed = bars[:-1]  # oxirgi sham yopilmagan
-    if len(closed) < SLOW + 5:
-        return
-    closes = [c.close for c in closed]
-    fast, slow = ema(closes, FAST), ema(closes, SLOW)
+    closed = bars[:-1]  # oxirgi sham hali yopilmagan
+    t = closed[-1].timestamp
+    if _last.get(uid) == t:
+        return  # bu shamni allaqachon tahlil qilganmiz
+    _last[uid] = t
 
-    if INTERVAL_MIN > 0:
-        if time.time() - _last_open.get(uid, 0) < INTERVAL_MIN * 60:
-            return
-        up = fast[-1] > slow[-1]
-        down = not up
-        _last_open[uid] = time.time()
-    else:
-        t = closed[-1].timestamp
-        if _last.get(uid) == t:
-            return
-        _last[uid] = t
-        up = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
-        down = fast[-2] >= slow[-2] and fast[-1] < slow[-1]
-        if not (up or down):
-            return
+    closes = [float(c.close) for c in closed]
+    if len(closes) < max(SLOW, TREND) + 5:
+        _analysis[uid] = f"Ma'lumot yetarli emas ({len(closes)} ta sham)"
+        return
+
+    fast, slow, trend = ema(closes, FAST), ema(closes, SLOW), ema(closes, TREND)
+    rsi_v = rsi(closes)
+    trend_up = closes[-1] > trend[-1]
+    cross_up = fast[-2] <= slow[-2] and fast[-1] > slow[-1]
+    cross_down = fast[-2] >= slow[-2] and fast[-1] < slow[-1]
+
+    side = None
+    if cross_up and trend_up and rsi_v < RSI_MAX:
+        side = "BUY"
+    elif cross_down and not trend_up and rsi_v > RSI_MIN:
+        side = "SELL"
+
+    _analysis[uid] = (
+        f"EMA{FAST}/{EMA_TXT(fast, slow)}, trend {'⬆️ ko`tarilish' if trend_up else '⬇️ tushish'}, "
+        f"RSI {rsi_v:.0f}, signal: {side or 'yo`q (kutyapmiz)'}"
+    )
+    if not side:
+        return
 
     for p in detail.positions:
         if p.symbol == SYMBOL:
             await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
 
     e = price
-    if up:
-        side = "BUY"
+    if side == "BUY":
         sl = round(e * (1 - SL_PCT / 100), DIGITS)
         tp = round(e * (1 + TP_PCT / 100), DIGITS)
     else:
-        side = "SELL"
         sl = round(e * (1 + SL_PCT / 100), DIGITS)
         tp = round(e * (1 - TP_PCT / 100), DIGITS)
     placed = 0
@@ -231,8 +262,13 @@ async def run_strategy(u):
         await app.bot.send_message(
             uid,
             f"✅ {side} {SYMBOL} {VOLUME} lot x {placed} ({mode.upper()})\n"
-            f"Taxminiy narx: {e}\nSL: {sl}\nTP: {tp}",
+            f"Taxminiy narx: {e}\nSL: {sl}\nTP: {tp}\n"
+            f"Sabab: {_analysis[uid]}",
         )
+
+
+def EMA_TXT(fast, slow):
+    return f"{SLOW} {'yuqorida' if fast[-1] > slow[-1] else 'pastda'}"
 
 
 async def strategy_loop():
@@ -256,7 +292,7 @@ async def strategy_loop():
             log.exception("loop xatosi")
 
 
-# ======================= FOYDALANUVCHI BOTI =======================
+# ----------------------------- FOYDALANUVCHI BOTI -----------------------------
 def kb(u):
     return InlineKeyboardMarkup(
         [
@@ -280,11 +316,10 @@ def kb(u):
 def menu_text(u):
     acc = u["accounts"].get(u["mode"])
     holat = "🟢 ISHLAYAPTI" if u["trading"] else "🔴 TO'XTATILGAN"
-    usul = f"har {INTERVAL_MIN} daq" if INTERVAL_MIN > 0 else "EMA kesishuvi"
     return (
         f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot x {NUM_TRADES}\n"
-        f"Usul: {usul} · SL {SL_PCT}% · TP {TP_PCT}%\n"
-        f"Himoya: breakeven {BE_TRIGGER_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
+        f"Tahlil: EMA{FAST}/{SLOW} + trend EMA{TREND} + RSI\n"
+        f"SL {SL_PCT}% · TP {TP_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
@@ -333,7 +368,6 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await get_detail(acc["id"])  # ulanishni tekshiradi (kerak bo'lsa qayta ulaydi)
             await save(uid, trading=True)
             _last.pop(uid, None)
-            _last_open.pop(uid, None)
             _day.pop(uid, None)
         elif d == "off":
             await save(uid, trading=False)
@@ -348,6 +382,7 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"\n\nBalans: {getattr(detail, 'balance', '?')}"
                 f"\nEquity: {getattr(detail, 'equity', '?')}"
                 f"\nOchiq pozitsiyalar: {len(pos)} (P/L: {round(pnl, 2)})"
+                f"\n\nOxirgi tahlil: {_analysis.get(uid, 'hali yo`q')}"
             )
         elif d == "switch":
             new = "real" if u["mode"] == "demo" else "demo"
@@ -484,7 +519,7 @@ async def stop_child(owner_id):
             log.exception("child to'xtatishda xato")
 
 
-# ======================= ASOSIY BOT (token qabul qiladi) =======================
+# ----------------------------- ASOSIY BOT (token qabul qiladi) -----------------------------
 async def m_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     u = await get_user(uid)
