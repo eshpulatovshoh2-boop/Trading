@@ -30,7 +30,9 @@ ENC_SECRET = os.environ["ENC_SECRET"]  # uzun tasodifiy matn, yo'qotmang!
 
 SYMBOL = os.getenv("SYMBOL", "XAUUSDm")
 TIMEFRAME = os.getenv("TIMEFRAME", "M15")  # M5, M15, M30, H1, H4
-VOLUME = min(float(os.getenv("VOLUME", "0.01")), float(os.getenv("MAX_VOLUME", "0.05")))
+MAX_VOLUME = float(os.getenv("MAX_VOLUME", "0.1"))  # eng katta ruxsat etilgan lot
+MIN_VOLUME = 0.01
+VOLUME = min(float(os.getenv("VOLUME", "0.01")), MAX_VOLUME)  # standart lot
 NUM_TRADES = int(os.getenv("NUM_TRADES", "3"))  # bitta signalda nechta savdo
 FAST = int(os.getenv("EMA_FAST", "9"))
 SLOW = int(os.getenv("EMA_SLOW", "21"))
@@ -114,6 +116,14 @@ async def get_detail(aid):
     except Exception:
         await asyncio.to_thread(tk.accounts.reconnect, aid)
         return await asyncio.to_thread(tk.accounts.get, aid)
+
+
+def user_lot(u):
+    try:
+        lot = float(u.get("lot", VOLUME))
+    except (TypeError, ValueError):
+        lot = VOLUME
+    return round(min(max(lot, MIN_VOLUME), MAX_VOLUME), 2)
 
 
 def pos_entry(p):
@@ -244,6 +254,7 @@ async def run_strategy(u):
     else:
         sl = round(e * (1 + SL_PCT / 100), DIGITS)
         tp = round(e * (1 - TP_PCT / 100), DIGITS)
+    lot = user_lot(u)
     placed = 0
     for _ in range(NUM_TRADES):
         await asyncio.to_thread(
@@ -252,7 +263,7 @@ async def run_strategy(u):
             type="market",
             symbol=SYMBOL,
             side=side,
-            volume=VOLUME,
+            volume=lot,
             stop_loss=sl,
             take_profit=tp,
         )
@@ -261,7 +272,7 @@ async def run_strategy(u):
     if app:
         await app.bot.send_message(
             uid,
-            f"✅ {side} {SYMBOL} {VOLUME} lot x {placed} ({mode.upper()})\n"
+            f"✅ {side} {SYMBOL} {lot} lot x {placed} ({mode.upper()})\n"
             f"Taxminiy narx: {e}\nSL: {sl}\nTP: {tp}\n"
             f"Sabab: {_analysis[uid]}",
         )
@@ -308,6 +319,7 @@ def kb(u):
                 Btn("➕ Demo ulash", callback_data="link_demo"),
                 Btn("➕ Real ulash", callback_data="link_real"),
             ],
+            [Btn(f"🎚 Lot: {user_lot(u)}", callback_data="lot")],
             [Btn("🗑 Hisobni uzish", callback_data="unlink")],
         ]
     )
@@ -317,7 +329,7 @@ def menu_text(u):
     acc = u["accounts"].get(u["mode"])
     holat = "🟢 ISHLAYAPTI" if u["trading"] else "🔴 TO'XTATILGAN"
     return (
-        f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {VOLUME} lot x {NUM_TRADES}\n"
+        f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {user_lot(u)} lot x {NUM_TRADES}\n"
         f"Tahlil: EMA{FAST}/{SLOW} + trend EMA{TREND} + RSI\n"
         f"SL {SL_PCT}% · TP {TP_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
         f"Rejim: {u['mode'].upper()}\n"
@@ -390,6 +402,14 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 extra = f"\n\n⚠️ Avval {new} hisobni ulang."
             else:
                 await save(uid, mode=new, trading=False)
+        elif d == "lot":
+            context.user_data["link"] = {"mode": None, "step": "lot"}
+            await show(
+                q,
+                f"Lot hajmini yozing ({MIN_VOLUME} dan {MAX_VOLUME} gacha, masalan 0.05).\n"
+                "Katta lot katta foyda ham, katta zarar ham degani.",
+            )
+            return
         elif d == "link_demo":
             context.user_data["link"] = {"mode": "demo", "step": "login"}
             await show(q, "DEMO hisob login raqamini yozing (faqat raqam):")
@@ -434,6 +454,24 @@ async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != uid or not link:
         return
     t = update.message.text.strip()
+    if link["step"] == "lot":
+        try:
+            lot = round(float(t.replace(",", ".")), 2)
+        except ValueError:
+            await update.message.reply_text("Lotni raqam bilan yozing, masalan 0.05:")
+            return
+        if lot < MIN_VOLUME or lot > MAX_VOLUME:
+            await update.message.reply_text(
+                f"Lot {MIN_VOLUME} dan {MAX_VOLUME} gacha bo'lishi kerak. Qayta yozing:"
+            )
+            return
+        context.user_data.pop("link", None)
+        await save(uid, lot=lot)
+        u = await get_user(uid)
+        await update.message.reply_text(
+            f"✅ Lot {lot} qilib o'rnatildi.\n\n" + menu_text(u), reply_markup=kb(u)
+        )
+        return
     if link["step"] == "login":
         if not t.isdigit():
             await update.message.reply_text("Login faqat raqam bo'lishi kerak. Qayta yozing:")
