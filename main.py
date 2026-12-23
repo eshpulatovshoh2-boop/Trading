@@ -46,6 +46,7 @@ CHECK_SECONDS = int(os.getenv("CHECK_SECONDS", "60"))
 BE_TRIGGER_PCT = float(os.getenv("BE_TRIGGER_PCT", "0.15"))  # shuncha foydada SL kirishga ko'chadi
 TRAIL_PCT = float(os.getenv("TRAIL_PCT", "0.15"))  # SL narxdan shuncha ortda yuradi
 DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "3"))  # kunlik zarar chegarasi (0 = o'chiq)
+TARGET_USD = float(os.getenv("TARGET_USD", "0"))  # standart foyda maqsadi, dollarda (0 = o'chiq)
 
 TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
 HOURS = int(os.getenv("CANDLE_HOURS", "0")) or max(
@@ -124,6 +125,18 @@ def user_lot(u):
     except (TypeError, ValueError):
         lot = VOLUME
     return round(min(max(lot, MIN_VOLUME), MAX_VOLUME), 2)
+
+
+def user_target(u):
+    try:
+        return max(float(u.get("target", TARGET_USD)), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def target_txt(u):
+    t = user_target(u)
+    return f"{t}$ (har bir savdo)" if t > 0 else "o'chiq"
 
 
 def pos_entry(p):
@@ -212,6 +225,20 @@ async def run_strategy(u):
         return
     price = float(bars[-1].close)  # joriy narxga yaqin qiymat
     await manage_positions(aid, uid, list(detail.positions), price)
+
+    target = user_target(u)
+    if target > 0:
+        for p in detail.positions:
+            if p.symbol != SYMBOL:
+                continue
+            profit = float(getattr(p, "profit", 0) or 0)
+            if profit >= target:
+                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+                app = children.get(uid)
+                if app:
+                    await app.bot.send_message(
+                        uid, f"💰 Foyda bilan yopildi: +{round(profit, 2)}$"
+                    )
 
     closed = bars[:-1]  # oxirgi sham hali yopilmagan
     t = closed[-1].timestamp
@@ -320,6 +347,7 @@ def kb(u):
                 Btn("➕ Real ulash", callback_data="link_real"),
             ],
             [Btn(f"🎚 Lot: {user_lot(u)}", callback_data="lot")],
+            [Btn("🎯 Foyda maqsadi", callback_data="target")],
             [Btn("🗑 Hisobni uzish", callback_data="unlink")],
         ]
     )
@@ -332,6 +360,7 @@ def menu_text(u):
         f"MT5 bot · {SYMBOL} · {TIMEFRAME} · {user_lot(u)} lot x {NUM_TRADES}\n"
         f"Tahlil: EMA{FAST}/{SLOW} + trend EMA{TREND} + RSI\n"
         f"SL {SL_PCT}% · TP {TP_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
+        f"Foyda maqsadi: {target_txt(u)}\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
@@ -402,6 +431,15 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 extra = f"\n\n⚠️ Avval {new} hisobni ulang."
             else:
                 await save(uid, mode=new, trading=False)
+        elif d == "target":
+            context.user_data["link"] = {"mode": None, "step": "target"}
+            await show(
+                q,
+                "Har bir savdo necha dollar foydaga yetganda yopilsin? Dollarda yozing "
+                "(masalan 1 yoki 5). O'chirish uchun 0 yozing.\n"
+                "Eslatma: maqsadga yetmasa, savdo SL yoki TP ga qadar ochiq turadi.",
+            )
+            return
         elif d == "lot":
             context.user_data["link"] = {"mode": None, "step": "lot"}
             await show(
@@ -454,6 +492,22 @@ async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != uid or not link:
         return
     t = update.message.text.strip()
+    if link["step"] == "target":
+        try:
+            val = round(float(t.replace(",", ".")), 2)
+        except ValueError:
+            await update.message.reply_text("Dollarni raqam bilan yozing, masalan 1 yoki 5:")
+            return
+        if val < 0 or val > 10000:
+            await update.message.reply_text("0 dan 10000 gacha raqam yozing:")
+            return
+        context.user_data.pop("link", None)
+        await save(uid, target=val)
+        u = await get_user(uid)
+        await update.message.reply_text(
+            f"✅ Foyda maqsadi: {target_txt(u)}\n\n" + menu_text(u), reply_markup=kb(u)
+        )
+        return
     if link["step"] == "lot":
         try:
             lot = round(float(t.replace(",", ".")), 2)
