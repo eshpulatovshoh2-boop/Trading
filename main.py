@@ -47,6 +47,7 @@ BE_TRIGGER_PCT = float(os.getenv("BE_TRIGGER_PCT", "0.15"))  # shuncha foydada S
 TRAIL_PCT = float(os.getenv("TRAIL_PCT", "0.15"))  # SL narxdan shuncha ortda yuradi
 DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "3"))  # kunlik zarar chegarasi (0 = o'chiq)
 TARGET_USD = float(os.getenv("TARGET_USD", "0"))  # standart foyda maqsadi, dollarda (0 = o'chiq)
+LOSS_USD = float(os.getenv("LOSS_USD", "0"))  # standart zarar chegarasi, dollarda (0 = o'chiq)
 
 TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
 HOURS = int(os.getenv("CANDLE_HOURS", "0")) or max(
@@ -139,6 +140,18 @@ def target_txt(u):
     return f"{t}$ (har bir savdo)" if t > 0 else "o'chiq"
 
 
+def user_loss(u):
+    try:
+        return max(float(u.get("loss", LOSS_USD)), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def loss_txt(u):
+    t = user_loss(u)
+    return f"-{t}$ (har bir savdo)" if t > 0 else "o'chiq"
+
+
 def pos_entry(p):
     for n in ("open_price", "price_open", "entry_price", "price"):
         v = getattr(p, n, None)
@@ -225,6 +238,22 @@ async def run_strategy(u):
         return
     price = float(bars[-1].close)  # joriy narxga yaqin qiymat
     await manage_positions(aid, uid, list(detail.positions), price)
+
+    max_loss = user_loss(u)
+    if max_loss > 0:
+        for p in detail.positions:
+            if p.symbol != SYMBOL:
+                continue
+            profit = float(getattr(p, "profit", 0) or 0)
+            if profit <= -max_loss:
+                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+                app = children.get(uid)
+                if app:
+                    await app.bot.send_message(
+                        uid,
+                        f"🔻 Zarar bilan yopildi: {round(profit, 2)}$ "
+                        f"(chegara -{max_loss}$)",
+                    )
 
     target = user_target(u)
     if target > 0:
@@ -348,6 +377,7 @@ def kb(u):
             ],
             [Btn(f"🎚 Lot: {user_lot(u)}", callback_data="lot")],
             [Btn("🎯 Foyda maqsadi", callback_data="target")],
+            [Btn("🔻 Zarar chegarasi", callback_data="loss")],
             [Btn("🗑 Hisobni uzish", callback_data="unlink")],
         ]
     )
@@ -361,6 +391,7 @@ def menu_text(u):
         f"Tahlil: EMA{FAST}/{SLOW} + trend EMA{TREND} + RSI\n"
         f"SL {SL_PCT}% · TP {TP_PCT}% · kunlik chegara {DAILY_LOSS_PCT}%\n"
         f"Foyda maqsadi: {target_txt(u)}\n"
+        f"Zarar chegarasi: {loss_txt(u)}\n"
         f"Rejim: {u['mode'].upper()}\n"
         f"Hisob: {acc['login'] if acc else 'ulanmagan'}\nHolat: {holat}"
     )
@@ -431,6 +462,16 @@ async def c_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 extra = f"\n\n⚠️ Avval {new} hisobni ulang."
             else:
                 await save(uid, mode=new, trading=False)
+        elif d == "loss":
+            context.user_data["link"] = {"mode": None, "step": "loss"}
+            await show(
+                q,
+                "Har bir savdo necha dollar zararga yetganda yopilsin? Dollarda yozing "
+                "(masalan 2). O'chirish uchun 0 yozing.\n"
+                "Eslatma: bot narxni har bir necha soniyada tekshiradi, shuning uchun "
+                "narx tez harakat qilsa, zarar chegaradan ko'proq bo'lishi mumkin.",
+            )
+            return
         elif d == "target":
             context.user_data["link"] = {"mode": None, "step": "target"}
             await show(
@@ -492,6 +533,22 @@ async def c_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != uid or not link:
         return
     t = update.message.text.strip()
+    if link["step"] == "loss":
+        try:
+            val = round(float(t.replace(",", ".")), 2)
+        except ValueError:
+            await update.message.reply_text("Dollarni raqam bilan yozing, masalan 2:")
+            return
+        if val < 0 or val > 10000:
+            await update.message.reply_text("0 dan 10000 gacha raqam yozing:")
+            return
+        context.user_data.pop("link", None)
+        await save(uid, loss=val)
+        u = await get_user(uid)
+        await update.message.reply_text(
+            f"✅ Zarar chegarasi: {loss_txt(u)}\n\n" + menu_text(u), reply_markup=kb(u)
+        )
+        return
     if link["step"] == "target":
         try:
             val = round(float(t.replace(",", ".")), 2)
