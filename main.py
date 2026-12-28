@@ -120,6 +120,16 @@ async def get_detail(aid):
         return await asyncio.to_thread(tk.accounts.get, aid)
 
 
+async def safe_close(aid, ticket):
+    """Pozitsiyani yopadi. U allaqachon yopilgan bo'lsa (SL/TP yoki oldingi qadam), xato bermaydi."""
+    try:
+        await asyncio.to_thread(tk.positions.close, aid, ticket=ticket)
+    except Exception as e:
+        if "TICKET_NOT_FOUND" in str(e):
+            return
+        raise
+
+
 def user_lot(u):
     try:
         lot = float(u.get("lot", VOLUME))
@@ -208,7 +218,7 @@ async def check_daily_loss(aid, uid, detail):
     if equity < st[1] * (1 - DAILY_LOSS_PCT / 100):
         for p in detail.positions:
             if p.symbol == SYMBOL:
-                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+                await safe_close(aid, p.ticket)
         await save(uid, trading=False)
         app = children.get(uid)
         if app:
@@ -246,7 +256,7 @@ async def run_strategy(u):
                 continue
             profit = float(getattr(p, "profit", 0) or 0)
             if profit <= -max_loss:
-                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+                await safe_close(aid, p.ticket)
                 app = children.get(uid)
                 if app:
                     await app.bot.send_message(
@@ -262,7 +272,7 @@ async def run_strategy(u):
                 continue
             profit = float(getattr(p, "profit", 0) or 0)
             if profit >= target:
-                await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+                await safe_close(aid, p.ticket)
                 app = children.get(uid)
                 if app:
                     await app.bot.send_message(
@@ -301,7 +311,7 @@ async def run_strategy(u):
 
     for p in detail.positions:
         if p.symbol == SYMBOL:
-            await asyncio.to_thread(tk.positions.close, aid, ticket=p.ticket)
+            await safe_close(aid, p.ticket)
 
     e = price
     if side == "BUY":
